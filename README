@@ -1,0 +1,305 @@
+# Xobriq Idempotent Payouts API
+
+A production-grade B2B bulk disbursement API demonstrating safe idempotent payment handling under network retries, client-side failures, and concurrent duplicate requests — the exact failure mode that, left unhandled, causes duplicate payouts from a corporate wallet.
+
+Built as a portfolio showcase project targeting Xobriq Technologies' B2B payment processing infrastructure.
+
+---
+
+## The Problem
+
+Corporate clients use a disbursement API to send bulk salaries to M-Pesa wallets. Under heavy traffic or network instability, clients frequently retry failed HTTP requests. Without idempotency handling, the same request arriving twice triggers two separate M-Pesa disbursements — money leaves the corporate wallet twice for a single intended payment.
+
+The naive fix — "check if we've seen this request before, then skip it" — breaks under concurrency. Two identical requests arriving within milliseconds of each other both pass the check before either has written a result. You need an atomic guard.
+
+---
+
+## The Solution
+
+Every disbursement request carries a client-generated `Idempotency-Key` header (a UUID). The API uses a two-layer defence:
+
+**Layer 1 — Redis atomic lock (fast path)**
+
+```
+Redis SET idem:{key} {status, hash} NX EX 86400
+```
+
+`NX` means "only set if not exists" — this is a single atomic Redis operation. Redis is single-threaded, so two concurrent requests racing to set the same key will always have exactly one winner. The loser gets `nil` back and is handled immediately without ever touching the database.
+
+**Layer 2 — Postgres unique constraint (backstop)**
+
+Even if the Redis logic had a bug, the `UNIQUE` constraint on `idempotency_key` in Postgres physically prevents a duplicate row from being inserted. The database is the final line of defence.
+
+---
+
+## Request Flow
+
+```
+Client Request (with Idempotency-Key header)
+          │
+          ▼
+  ┌───────────────────────────────┐
+  │   Redis SETNX atomic check   │
+  └───────────────────────────────┘
+          │
+    ┌─────┴──────┐
+    │            │
+  New key    Key exists
+    │            │
+    │     ┌──────┴──────────┐
+    │     │                 │
+    │  processing        completed
+    │     │                 │
+    │   409 Conflict    Return cached
+    │                   response (200)
+    │
+    ▼
+  Compute request fingerprint (SHA-256)
+          │
+          ▼
+  INSERT into Postgres (payouts table)
+          │
+          ▼
+  Call M-Pesa provider (mock)
+          │
+     ┌────┴────┐
+     │         │
+  succeeded  failed/timeout
+     │         │
+     └────┬────┘
+          │
+          ▼
+  Update Redis key → {status, cached response}
+  Write PayoutEvent audit log entry
+          │
+          ▼
+  Return response to client
+```
+
+---
+
+## Fingerprint Mismatch Protection
+
+If a client reuses an `Idempotency-Key` with a different request body (different recipient or amount), the API computes a SHA-256 hash of the payload and compares it against the stored hash. A mismatch returns `422` immediately — the key cannot be repurposed. This prevents a class of bugs where a client-side retry loop accidentally sends the wrong payload with a previously used key.
+
+```python
+request_hash = hashlib.sha256(
+    json.dumps({
+        "recipient_msisdn": req.recipient_msisdn,
+        "amount": str(req.amount),
+        "currency": req.currency,
+    }, sort_keys=True).encode()
+).hexdigest()
+```
+
+---
+
+## Stack
+
+| Layer | Technology | Role |
+|---|---|---|
+| API framework | FastAPI | Routing, validation, async request handling |
+| Application server | Uvicorn | ASGI server |
+| Idempotency store | Redis 7 | Atomic SETNX lock, cached responses, TTL expiry |
+| Database | PostgreSQL 16 | Durable payout records, audit trail, unique constraint backstop |
+| ORM | SQLAlchemy 2 (async) | Database models and session management |
+| Data validation | Pydantic v2 | Request/response schema validation |
+| Provider | Mocked M-Pesa | Injectable latency, failure rate, timeout rate for testing |
+
+---
+
+## Project Structure
+
+```
+xobriq-idempotent-payouts/
+├── app/
+│   ├── __init__.py
+│   ├── config.py          # Environment-based settings (pydantic-settings)
+│   ├── db.py              # Async SQLAlchemy engine and session factory
+│   ├── models.py          # Payout and PayoutEvent ORM models
+│   ├── schemas.py         # Pydantic request/response schemas
+│   ├── redis_client.py    # Async Redis client
+│   ├── mpesa_mock.py      # Mocked M-Pesa provider with chaos controls
+│   └── main.py            # FastAPI app, routes, idempotency logic
+├── test_concurrency.py    # 20-request concurrent load test
+├── docker-compose.yml     # Postgres + Redis containers
+├── requirements.txt
+└── .env.example
+```
+
+---
+
+## Database Schema
+
+**`payouts`** — one row per unique disbursement
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID | Primary key, generated client-side |
+| `idempotency_key` | TEXT | Unique constraint — Postgres-level backstop |
+| `request_hash` | TEXT | SHA-256 of payload — detects key reuse with different body |
+| `status` | TEXT | `pending` → `processing` → `succeeded` / `failed` |
+| `amount` | NUMERIC(12,2) | Exact decimal — never float for money |
+| `recipient_msisdn` | TEXT | Kenyan M-Pesa number, validated on input |
+| `provider_ref` | TEXT | M-Pesa transaction ID, null until provider responds |
+
+**`payout_events`** — append-only audit log
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `payout_id` | UUID | FK → payouts.id |
+| `event_type` | TEXT | `request_received`, `provider_succeeded`, `provider_failed`, `provider_timed_out` |
+| `payload` | JSONB | Full context for the event — request body, provider ref, error messages |
+| `created_at` | TIMESTAMPTZ | UTC timestamp |
+
+---
+
+## Run Locally
+
+```bash
+# 1. Start Postgres and Redis
+docker compose up -d
+
+# 2. Install dependencies
+python -m venv venv
+source venv/bin/activate  # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+
+# 3. Configure environment
+cp .env.example .env
+
+# 4. Start the API
+uvicorn app.main:app --reload
+```
+
+API runs at `http://localhost:8000`. Interactive docs at `http://localhost:8000/docs`.
+
+---
+
+## API Reference
+
+### `POST /disburse`
+
+Disburse funds to an M-Pesa wallet.
+
+**Required header:** `Idempotency-Key: <uuid>`
+
+**Query parameters (for testing):**
+- `simulate_failure` — float 0.0–1.0, probability of provider rejection
+- `simulate_timeout` — float 0.0–1.0, probability of provider timeout
+- `simulate_latency` — float seconds, default 0.5
+
+**Request:**
+```json
+{
+  "recipient_msisdn": "254712345678",
+  "amount": 1000,
+  "currency": "KES"
+}
+```
+
+**Responses:**
+
+| Status | Meaning |
+|---|---|
+| `201 Created` | New payout processed |
+| `200 OK` | Duplicate key — returning cached response from original request |
+| `409 Conflict` | Duplicate key — original request still in-flight |
+| `422 Unprocessable` | Key reused with different payload, or validation error |
+
+---
+
+### `GET /payouts/{id}`
+
+Retrieve a payout by ID.
+
+### `GET /payouts/{id}/events`
+
+Full chronological audit trail for a payout.
+
+**Example response:**
+```json
+{
+  "payout_id": "60318f48-4828-4ea5-9bd2-31b30251ae6b",
+  "status": "succeeded",
+  "total_events": 2,
+  "events": [
+    {
+      "event_type": "request_received",
+      "payload": {"recipient_msisdn": "254712345678", "amount": 1000.0, "currency": "KES"},
+      "created_at": "2026-07-01T08:44:43.224200+00:00"
+    },
+    {
+      "event_type": "provider_succeeded",
+      "payload": {"provider_ref": "MPESA-A71055D8A118"},
+      "created_at": "2026-07-01T08:44:43.743868+00:00"
+    }
+  ]
+}
+```
+
+---
+
+## Concurrency Test Results
+
+20 simultaneous requests, same idempotency key, same payload:
+
+```
+============================================================
+  Xobriq Idempotency Concurrency Test
+============================================================
+  Firing 20 simultaneous requests
+  Idempotency-Key: concurrency-test-b275d018-05a7-44d8-929b-447352ffac91
+  Payload: {'recipient_msisdn': '254712345678', 'amount': 1000, 'currency': 'KES'}
+============================================================
+
+  RESULTS SUMMARY
+  ────────────────────────────────────────
+  201 Created  (real payout)   : 1
+  200 OK       (cached replay) : 0
+  409 Conflict (in-flight)     : 19
+  Errors                       : 0
+  ────────────────────────────────────────
+  Total requests               : 20
+
+  IDEMPOTENCY PROOF
+  ────────────────────────────────────────
+  Unique payout IDs      : 1
+  Unique provider refs   : 1
+  Payout ID              : e63dfd91-22f2-4f01-91b9-4ea05f6cc2ae
+  Provider ref           : MPESA-58E6E944D91F
+
+  ────────────────────────────────────────
+  ✅ PASSED — 20 concurrent requests produced exactly 1 payout
+  ────────────────────────────────────────
+```
+
+19 requests that would have each triggered a duplicate M-Pesa disbursement in a naive system were intercepted by the Redis atomic lock. One payout. One provider reference. Zero duplicate transactions.
+
+---
+
+## Key Engineering Decisions
+
+**Why Redis for the lock, not Postgres?**
+Postgres `INSERT ... ON CONFLICT` could handle deduplication, but it doesn't give you the in-flight state distinction. Redis `SETNX` lets you store `{status: "processing"}` atomically, so a duplicate arriving while the first request is mid-flight gets a `409` rather than either a duplicate attempt or a silent incorrect response.
+
+**Why keep the Postgres unique constraint anyway?**
+Defence in depth. Redis is fast but operates in memory — in a crash/restart scenario between the Redis write and the Postgres write, the constraint ensures the database never holds two rows for the same payment regardless of what the cache says.
+
+**Why NUMERIC(12,2) not float?**
+Floating point cannot represent decimal fractions exactly. `0.1 + 0.2 = 0.30000000000000004` in binary float. For financial amounts, exact decimal arithmetic is non-negotiable. `NUMERIC(12,2)` stores values like `1000.00` with exact precision up to 9,999,999,999.99.
+
+**Why append-only events instead of updating a status column?**
+A mutable status column tells you where a payout ended up. An append-only event log tells you everything that happened along the way, with timestamps. In a disputed transaction or a reconciliation audit, the event log is the evidence. You can reconstruct the full lifecycle of any payout from creation to resolution.
+
+---
+
+## What This Demonstrates
+
+- Distributed systems failure mode awareness — not just "handle errors" but understanding *which* errors mean what in a financial context
+- Atomic operation design using Redis `SETNX` to eliminate race conditions
+- Defence-in-depth architecture — Redis as fast guard, Postgres unique constraint as backstop
+- Financial data modelling — exact decimal types, append-only audit logs, clear state machines
+- Production API patterns — dependency injection, async throughout, typed schemas separating API and DB concerns
+- Testable infrastructure — injectable failure/timeout/latency controls for deterministic chaos testing

@@ -12,7 +12,7 @@ class DisburseRequest(BaseModel):
     def validate_msisdn(cls, v: str) -> str:
         v = v.strip()
         if not v.startswith("254") or not v[3:].isdigit() or len(v) != 12:
-            raise ValueError("recipient_msisdn must be a 12-digit Safaricom number starting with 254")
+            raise ValueError("recipient_msisdn must be a 12-digit number starting with 254")
         return v
 
     @field_validator("currency")
@@ -26,7 +26,7 @@ class DisburseRequest(BaseModel):
 
 
 class DisburseResponse(BaseModel):
-    payout_id: uuid.UUID
+    id: uuid.UUID
     status: str
     provider_ref: str | None = None
     idempotency_key: str
